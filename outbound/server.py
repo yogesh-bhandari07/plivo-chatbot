@@ -8,6 +8,9 @@
 
 Webhook server to handle outbound call requests, initiate calls via Plivo API,
 and handle subsequent WebSocket connections for Media Streams.
+
+Naya: agent_id / run_id / variables pass-through, aur /hangup (busy / no-answer ka
+status Laravel tak).
 """
 
 import base64
@@ -27,14 +30,25 @@ load_dotenv(override=True)
 
 # Import the bot once at startup so the heavy libraries (pipecat, google, deepgram...)
 # are already loaded when the first call connects. This removes the long first-call silence.
+from agent_config import post_call_status  # noqa: E402
 from bot import bot  # noqa: E402
+
+# Plivo hangup ke ye statuses matlab call kabhi connect hi nahi hui
+UNANSWERED_STATUSES = {"busy", "no-answer", "timeout", "failed", "cancel", "rejected"}
+
+# /start ke body me jo keys aage bot tak jaani chahiye
+PASS_THROUGH_KEYS = ("user_name", "provider", "context", "agent_id", "run_id", "ai_call_id", "variables")
 
 
 # ----------------- HELPERS ----------------- #
 
 
 async def make_plivo_call(
-    session: aiohttp.ClientSession, to_number: str, from_number: str, answer_url: str
+    session: aiohttp.ClientSession,
+    to_number: str,
+    from_number: str,
+    answer_url: str,
+    hangup_url: str | None = None,
 ):
     """Make an outbound call using Plivo's REST API."""
     auth_id = os.getenv("PLIVO_AUTH_ID")
@@ -56,6 +70,10 @@ async def make_plivo_call(
         "answer_url": answer_url,
         "answer_method": "GET",
     }
+    if hangup_url:
+        # hangup_url na do toh Plivo answer_url pe hi hangup bhejta hai
+        data["hangup_url"] = hangup_url
+        data["hangup_method"] = "POST"
 
     url = f"https://api.plivo.com/v1/Account/{auth_id}/Call/"
 
@@ -130,12 +148,19 @@ async def initiate_outbound_call(request: Request) -> JSONResponse:
         # Extract body data if provided
         body_data = dict(data.get("body", {}) or {})
 
-        # Also accept user_name / context directly at the top level of the request
-        for key in ("user_name", "provider", "context"):
+        # Top-level keys bhi accept karo (Laravel yahin bhejta hai)
+        for key in PASS_THROUGH_KEYS:
             if data.get(key):
                 body_data[key] = data[key]
         body_data["phone_number"] = phone_number
-        print(f"Processing outbound call to {phone_number}")
+
+        if not body_data.get("agent_id"):
+            raise HTTPException(status_code=400, detail="Missing 'agent_id' in the request body")
+
+        print(
+            f"Processing outbound call to {phone_number} "
+            f"(agent={body_data['agent_id']}, run={body_data.get('run_id')})"
+        )
 
         # Get server URL for answer URL
         host = request.headers.get("host")
@@ -156,6 +181,11 @@ async def initiate_outbound_call(request: Request) -> JSONResponse:
             body_encoded = urllib.parse.quote(body_json)
             answer_url = f"{answer_url}?body_data={body_encoded}"
 
+        # Hangup URL: busy / no-answer ka pata yahin se chalta hai (run_id ke saath)
+        hangup_url = f"{protocol}://{host}/hangup"
+        if body_data.get("run_id"):
+            hangup_url += f"?run_id={urllib.parse.quote(str(body_data['run_id']))}"
+
         # Initiate outbound call via Plivo
         try:
             call_result = await make_plivo_call(
@@ -163,6 +193,7 @@ async def initiate_outbound_call(request: Request) -> JSONResponse:
                 to_number=phone_number,
                 from_number=os.getenv("PLIVO_PHONE_NUMBER"),
                 answer_url=answer_url,
+                hangup_url=hangup_url,
             )
 
             # Extract call UUID from Plivo response
@@ -187,6 +218,24 @@ async def initiate_outbound_call(request: Request) -> JSONResponse:
             "phone_number": phone_number,
         }
     )
+
+
+@app.post("/hangup")
+async def plivo_hangup(request: Request, run_id: str = Query(None)) -> JSONResponse:
+    """Plivo ka hangup callback.
+
+    Sirf wo statuses Laravel ko jaate hain jab call connect hi nahi hui (busy, no-answer...).
+    'completed' ko ignore karte hain: connected call ka result bot khud bhejta hai.
+    """
+    raw = (await request.body()).decode("utf-8", errors="ignore")
+    form = {k: v[0] for k, v in urllib.parse.parse_qs(raw).items()}
+    status = (form.get("CallStatus") or "").lower()
+    print(f"Plivo hangup: run={run_id} status={status} cause={form.get('HangupCauseName')}")
+
+    if run_id and status in UNANSWERED_STATUSES:
+        await post_call_status(run_id, status)
+
+    return JSONResponse({"ok": True})
 
 
 @app.get("/answer")
@@ -285,9 +334,7 @@ async def websocket_endpoint(
         print("No body parameter received")
 
     try:
-        # Import the bot function from the bot module
         from pipecat.runner.types import WebSocketRunnerArguments
-
 
         # Create runner arguments with body data
         runner_args = WebSocketRunnerArguments(websocket=websocket, body=body_data)
