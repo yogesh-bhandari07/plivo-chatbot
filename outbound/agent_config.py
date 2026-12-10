@@ -83,10 +83,11 @@ async def post_call_status(run_id, status: str, callback_at: str | None = None) 
     if callback_at:
         payload["callback_at"] = callback_at
 
-    headers = {"Accept": "application/json"}
-    if _env("AUTOCRM_WEBHOOK_SECRET"):
-        headers["X-Webhook-Secret"] = _env("AUTOCRM_WEBHOOK_SECRET")
-
+    headers = {
+            "Authorization": f"Bearer {_env('AUTOCRM_AGENT_TOKEN')}",
+            "Accept": "application/json",
+        }
+    print(f"call-status webhook run={run_id} status={status} payload={payload} headers={headers}")
     try:
         async with httpx.AsyncClient(timeout=10) as client:
             resp = await client.post(f"{base}/api/autocrm/webhooks/call-status", json=payload, headers=headers)
@@ -196,6 +197,10 @@ def make_submit_handler(state: CallState, call_id: str):
         result = {"ok": False, "error": "unknown"}
         try:
             async with httpx.AsyncClient(timeout=15) as client:
+                headers = {
+                        "Authorization": f"Bearer {_env('AUTOCRM_AGENT_TOKEN')}",
+                        "Accept": "application/json",
+                    }
                 resp = await client.post(form["submit_url"], json=payload, headers=headers)
             if resp.status_code < 300:
                 state.submitted = True
@@ -314,6 +319,10 @@ async def post_call_artifacts(ai_call_id, payload: dict) -> bool:
     for attempt, delay in enumerate((1, 3, 0), start=1):
         try:
             async with httpx.AsyncClient(timeout=20) as client:
+                headers = {
+                    "Authorization": f"Bearer {_env('AUTOCRM_AGENT_TOKEN')}",
+                    "Accept": "application/json",
+                }
                 resp = await client.post(url, json=payload, headers=headers)
             if resp.status_code < 300:
                 logger.info(f"call artifacts delivered ai_call={ai_call_id}")
