@@ -23,7 +23,7 @@ try:
 except ImportError:
     from pipecat.adapters.schemas.function_schema import FunctionSchema
 
-from call_store import save_callback_result
+from outbound.call_store import save_callback_result
 
 MAX_SUBMIT_ATTEMPTS = 3
 IST = timezone(timedelta(hours=5, minutes=30))

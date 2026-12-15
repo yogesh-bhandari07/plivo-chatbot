@@ -28,7 +28,7 @@ load_dotenv(override=True)
 
 from agent_config import post_call_status  # noqa: E402
 from bot import bot  # noqa: E402
-from call_store import (  # noqa: E402
+from outbound.call_store import (  # noqa: E402
     get_call_record,
     get_undelivered_calls,
     mark_delivered,
