@@ -4,11 +4,7 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""bot.py - config-driven voice agent.
-
-Prompt, opening line, tools, form aur voice settings sab Laravel (AutoCRM) se aate hain.
-/start body me chahiye: agent_id, run_id, variables (aur phone_number, user_name...).
-"""
+"""bot.py - config-driven voice agent for Indian outbound calls."""
 
 import json
 import os
@@ -22,16 +18,23 @@ from loguru import logger
 from pipecat.audio.utils import pcm_to_wav
 from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.audio.vad.vad_analyzer import VADParams
-from pipecat.frames.frames import Frame, LLMRunFrame, TranscriptionFrame, TTSSpeakFrame
+from pipecat.frames.frames import (
+    Frame,
+    InterruptionFrame,
+    LLMRunFrame,
+    TextFrame,
+    TranscriptionFrame,
+    TTSSpeakFrame,
+)
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
-from pipecat.processors.audio.audio_buffer_processor import AudioBufferProcessor
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response import LLMFullResponseAggregator
 from pipecat.processors.aggregators.llm_response_universal import (
     LLMContextAggregatorPair,
     LLMUserAggregatorParams,
 )
+from pipecat.processors.audio.audio_buffer_processor import AudioBufferProcessor
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.runner.types import RunnerArguments
 from pipecat.runner.utils import create_transport
@@ -44,8 +47,13 @@ from pipecat.workers.runner import WorkerRunner
 
 try:
     from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
-except ImportError:  # purane pipecat versions
+except ImportError:
     from pipecat.adapters.schemas.tools_schema import ToolsSchema
+
+try:
+    from google.genai.types import ThinkingConfig
+except ImportError:
+    ThinkingConfig = None
 
 from agent_config import (
     CallState,
@@ -61,22 +69,16 @@ from agent_config import (
 
 load_dotenv(override=True)
 
-# Required .env values:
-# GOOGLE_API_KEY, DEEPGRAM_API_KEY, CARTESIA_API_KEY
-# LARAVEL_BASE_URL, AUTOCRM_AGENT_TOKEN, AUTOCRM_WEBHOOK_SECRET (optional)
-# CARTESIA_VOICE_ID   (agar agent ke voice settings me voice_id nahi hai)
-# Optional: CARTESIA_MODEL, CARTESIA_SPEED, CARTESIA_VOLUME, CARTESIA_EMOTION
-# Optional VAD tuning (noise se bot beech me na ruke): VAD_CONFIDENCE=0.8  VAD_MIN_VOLUME=0.7
-
 # ---------------------------------------------------------------------------
 # Logs, transcripts, and recordings
 # ---------------------------------------------------------------------------
 BASE_DIR = Path(__file__).parent
 LOG_DIR = BASE_DIR / "logs"
+CALL_LOG_DIR = LOG_DIR / "calls"
 TRANSCRIPT_DIR = LOG_DIR / "transcripts"
 RECORDING_DIR = BASE_DIR / "recordings"
 
-for directory in (LOG_DIR, TRANSCRIPT_DIR, RECORDING_DIR):
+for directory in (LOG_DIR, CALL_LOG_DIR, TRANSCRIPT_DIR, RECORDING_DIR):
     directory.mkdir(parents=True, exist_ok=True)
 
 USER_INPUT_LOG_FILE = LOG_DIR / "user_inputs.log"
@@ -93,6 +95,18 @@ def safe_filename(value: str) -> str:
     """Return a filesystem-safe identifier for call-specific files."""
     cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", value or "")
     return cleaned[:120] or str(uuid.uuid4())
+
+
+def add_call_log_sink(call_id: str) -> int:
+    """Create an isolated per-call log file under logs/calls/<call_id>.log."""
+    log_path = CALL_LOG_DIR / f"{call_id}.log"
+    return logger.add(
+        str(log_path),
+        level="INFO",
+        format="{time:YYYY-MM-DD HH:mm:ss.SSS} | {level:<7} | {message}",
+        filter=lambda record: record["extra"].get("call_id") == call_id,
+        enqueue=True,
+    )
 
 
 class CallArtifacts:
@@ -156,23 +170,44 @@ class CallArtifacts:
         self._save_transcript(ended_at=datetime.now(IST).isoformat())
 
 
-class UserInputLogger(FrameProcessor):
-    """Save final STT transcriptions to both text log and call JSON transcript."""
+class CallEventLogger(FrameProcessor):
+    """Log final STT transcriptions and user interruptions."""
 
-    def __init__(self, artifacts: CallArtifacts):
+    def __init__(self, artifacts: CallArtifacts, state: CallState):
         super().__init__()
         self.artifacts = artifacts
+        self.state = state
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
 
-        if isinstance(frame, TranscriptionFrame):
+        if isinstance(frame, InterruptionFrame):
+            logger.info("EVENT: user interrupted bot")
+
+        elif isinstance(frame, TranscriptionFrame):
             text = (frame.text or "").strip()
             if text:
+                self.state.current_turn_spoke = False
                 now = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S")
                 write_user_log(f"[{now}] USER: {text}")
                 self.artifacts.add_message("user", text)
-                logger.info(f"User said: {text}")
+                logger.info(f"USER: {text}")
+
+        await self.push_frame(frame, direction)
+
+
+class AssistantTurnTracker(FrameProcessor):
+    """Track whether the LLM emitted spoken text in the current turn."""
+
+    def __init__(self, state: CallState):
+        super().__init__()
+        self.state = state
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+
+        if isinstance(frame, TextFrame) and (frame.text or "").strip():
+            self.state.current_turn_spoke = True
 
         await self.push_frame(frame, direction)
 
@@ -181,17 +216,13 @@ class UserInputLogger(FrameProcessor):
 # Helpers
 # ---------------------------------------------------------------------------
 def make_noise_filter(config: dict):
-    """Agent me noise_filter on ho toh caller ki incoming audio saaf karo (RNNoise).
-
-    Install: pip install "pipecat-ai[rnnoise]"
-    Na mile toh call bina filter ke chalti hai.
-    """
+    """Enable RNNoise incoming audio filter when configured on the agent."""
     if not config.get("noise_filter"):
         return None
     try:
         from pipecat.audio.filters.rnnoise_filter import RNNoiseFilter
 
-        logger.info("Noise filter: RNNoise on")
+        logger.info("Noise filter: RNNoise enabled")
         return RNNoiseFilter()
     except Exception as e:
         logger.warning(f"Noise filter requested but unavailable ({e}); continuing without it")
@@ -199,16 +230,18 @@ def make_noise_filter(config: dict):
 
 
 def make_vad() -> SileroVADAnalyzer:
-    params = VADParams()
-    if os.getenv("VAD_CONFIDENCE"):
-        params.confidence = float(os.getenv("VAD_CONFIDENCE"))
-    if os.getenv("VAD_MIN_VOLUME"):
-        params.min_volume = float(os.getenv("VAD_MIN_VOLUME"))
+    """Tune Silero VAD for 8kHz Indian telephony with background noise."""
+    params = VADParams(
+        confidence=float(os.getenv("VAD_CONFIDENCE", "0.75")),
+        min_volume=float(os.getenv("VAD_MIN_VOLUME", "0.6")),
+        start_secs=float(os.getenv("VAD_START_SECS", "0.2")),
+        stop_secs=float(os.getenv("VAD_STOP_SECS", "0.7")),
+    )
     return SileroVADAnalyzer(params=params)
 
 
 def build_variables(body: dict) -> dict:
-    """Laravel ke bheje variables + purane top-level keys (user_name, provider)."""
+    """Merge Laravel variables with legacy top-level keys (user_name, provider)."""
     variables = {k: body[k] for k in ("user_name", "provider") if body.get(k)}
     variables.update(body.get("variables") or {})
     return variables
@@ -220,12 +253,10 @@ def build_variables(body: dict) -> dict:
 async def run_bot(transport: BaseTransport, handle_sigint: bool, body: dict, config: dict):
     user_name = body.get("user_name") or "Unknown"
     phone_number = body.get("phone_number") or "Unknown"
-    logger.info(f"Call details: agent={config.get('agent_id')} run={body.get('run_id')} user={user_name}")
 
     vs = config.get("voice_settings") or {}
     opening_line = (config.get("opening_line") or "").strip()
 
-    # Call-specific transcript and recording artifacts + state.
     artifacts = CallArtifacts(body)
     state = CallState(
         run_id=body.get("run_id"),
@@ -234,163 +265,188 @@ async def run_bot(transport: BaseTransport, handle_sigint: bool, body: dict, con
         ai_call_id=body.get("ai_call_id"),
     )
 
-    # ---- LLM ----
-    llm = GoogleLLMService(
-        api_key=os.getenv("GOOGLE_API_KEY"),
-        settings=GoogleLLMService.Settings(
-            model=config.get("llm_model") or "gemini-2.5-flash",
-            system_instruction=config["system_prompt"],
-        ),
-    )
+    sink_id = add_call_log_sink(artifacts.call_id)
 
-    handlers = {
-        "call_action": make_end_handler(state, write_user_log),
-        "schedule_callback": make_callback_handler(state),
-    }
-    if state.form:
-        handlers["submit_form"] = make_submit_handler(state, artifacts.call_id)
+    with logger.contextualize(call_id=artifacts.call_id):
+        # ---- LLM ----
+        llm_settings_kwargs = {
+            "model": config.get("llm_model") or "gemini-2.5-flash",
+            "system_instruction": config["system_prompt"],
+        }
+        thinking_budget = int(os.getenv("GEMINI_THINKING_BUDGET", "128"))
+        if ThinkingConfig and thinking_budget > 0:
+            llm_settings_kwargs["thinking"] = ThinkingConfig(thinking_budget=thinking_budget)
 
-    tools = build_tools(config)
-    for tool in tools:
-        llm.register_function(tool.name, handlers[tool.name])
-    logger.info(f"Tools: {[t.name for t in tools]}")
+        llm = GoogleLLMService(
+            api_key=os.getenv("GOOGLE_API_KEY"),
+            settings=GoogleLLMService.Settings(**llm_settings_kwargs),
+        )
 
-    # ---- STT ----
-    # nova-3 + "multi" understands Hindi and English (Hinglish) in the same call
-    stt = DeepgramSTTService(
-        api_key=os.getenv("DEEPGRAM_API_KEY"),
-        settings=DeepgramSTTService.Settings(model="nova-3", language="multi"),
-    )
+        handlers = {
+            "call_action": make_end_handler(state, write_user_log),
+            "schedule_callback": make_callback_handler(state),
+        }
+        if state.form:
+            handlers["submit_form"] = make_submit_handler(state, artifacts.call_id)
 
-    # ---- TTS ----
-    # language=None: call English se shuru hoti hai aur caller ki language follow karti hai.
-    tts = CartesiaTTSService(
-        api_key=os.getenv("CARTESIA_API_KEY"),
-        settings=CartesiaTTSService.Settings(
-            model=os.getenv("CARTESIA_MODEL", "sonic-3.6"),
-            voice=vs.get("voice_id") or os.getenv("CARTESIA_VOICE_ID"),
-            language=None,
-            generation_config=GenerationConfig(
-                speed=float(vs.get("speed") or os.getenv("CARTESIA_SPEED", "0.90")),
-                volume=float(os.getenv("CARTESIA_VOLUME", "1.0")),
-                emotion=vs.get("emotion") or os.getenv("CARTESIA_EMOTION", "content"),
+        tools = build_tools(config)
+        for tool in tools:
+            llm.register_function(tool.name, handlers[tool.name])
+
+        logger.info(
+            f"CALL INIT | call_uuid={artifacts.call_id} run={state.run_id} "
+            f"agent={state.agent_id} ai_call={state.ai_call_id} user={user_name} "
+            f"phone={phone_number} tools={[t.name for t in tools]} has_form={bool(state.form)}"
+        )
+
+        # ---- STT ----
+        stt = DeepgramSTTService(
+            api_key=os.getenv("DEEPGRAM_API_KEY"),
+            settings=DeepgramSTTService.Settings(
+                model="nova-3",
+                language="multi",
+                smart_format=True,
+                endpointing=int(os.getenv("DEEPGRAM_ENDPOINTING_MS", "300")),
             ),
-        ),
-    )
-
-    user_input_logger = UserInputLogger(artifacts)
-    assistant_text_logger = LLMFullResponseAggregator()
-
-    @assistant_text_logger.event_handler("on_completion")
-    async def on_assistant_completion(aggregator, completion: str, completed: bool):
-        if completion and completion.strip():
-            artifacts.add_message("assistant", completion)
-            write_user_log(f"[BOT] {completion.strip()}")
-
-    # Stereo WAV: caller ek channel, bot dusra.
-    audio_buffer = AudioBufferProcessor(
-        sample_rate=8000, num_channels=2, buffer_size=0, auto_start_recording=True
-    )
-
-    @audio_buffer.event_handler("on_audio_data")
-    async def on_audio_data(buffer, audio: bytes, sample_rate: int, num_channels: int):
-        artifacts.save_recording(audio, sample_rate, num_channels)
-
-    @audio_buffer.event_handler("on_recording_started")
-    async def on_recording_started(buffer):
-        logger.info(f"Audio recording started for call {artifacts.call_id}")
-
-    @audio_buffer.event_handler("on_recording_stopped")
-    async def on_recording_stopped(buffer):
-        logger.info(f"Audio recording stopped for call {artifacts.call_id}")
-
-    # First user turn = chhota silent context (Gemini ko user turn se shuru chahiye).
-    if opening_line:
-        kickoff = (
-            "The call has connected and the opening line was already spoken aloud: "
-            f'"{opening_line}" Do not say it again. Wait for the caller\'s reply and '
-            "continue from the next step of the flow."
         )
-    else:
-        kickoff = "The call has connected. Begin the call now."
 
-    context = LLMContext(
-        messages=[{"role": "user", "content": kickoff}],
-        tools=ToolsSchema(standard_tools=tools),
-    )
-    user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
-        context,
-        user_params=LLMUserAggregatorParams(vad_analyzer=make_vad()),
-    )
-
-    pipeline = Pipeline(
-        [
-            transport.input(),
-            stt,
-            user_input_logger,
-            user_aggregator,
-            llm,
-            assistant_text_logger,
-            tts,
-            transport.output(),
-            audio_buffer,
-            assistant_aggregator,
-        ]
-    )
-
-    worker = PipelineWorker(
-        pipeline,
-        params=PipelineParams(
-            audio_in_sample_rate=8000,
-            audio_out_sample_rate=8000,
-            enable_metrics=True,
-            enable_usage_metrics=True,
-        ),
-    )
-
-    runner = WorkerRunner(handle_sigint=handle_sigint)
-    await runner.add_workers(worker)
-
-    @transport.event_handler("on_client_connected")
-    async def on_client_connected(transport, client):
-        logger.info("Starting outbound call conversation")
-        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        write_user_log(
-            f"\n===== CALL STARTED [{now}] | call_uuid: {artifacts.call_id} | run: {state.run_id} "
-            f"| name: {user_name} | phone: {phone_number} ====="
+        # ---- TTS ----
+        tts = CartesiaTTSService(
+            api_key=os.getenv("CARTESIA_API_KEY"),
+            settings=CartesiaTTSService.Settings(
+                model=os.getenv("CARTESIA_MODEL", "sonic-3.6"),
+                voice=vs.get("voice_id") or os.getenv("CARTESIA_VOICE_ID"),
+                language=None,
+                generation_config=GenerationConfig(
+                    speed=float(vs.get("speed") or os.getenv("CARTESIA_SPEED", "0.90")),
+                    volume=float(os.getenv("CARTESIA_VOLUME", "1.0")),
+                    emotion=vs.get("emotion") or os.getenv("CARTESIA_EMOTION", "content"),
+                ),
+            ),
         )
+
+        call_event_logger = CallEventLogger(artifacts, state)
+        assistant_turn_tracker = AssistantTurnTracker(state)
+        assistant_text_logger = LLMFullResponseAggregator()
+
+        @assistant_text_logger.event_handler("on_completion")
+        async def on_assistant_completion(aggregator, completion: str, completed: bool):
+            clean = (completion or "").strip()
+            if clean:
+                artifacts.add_message("assistant", clean)
+                write_user_log(f"[BOT] {clean}")
+                logger.info(f"BOT: {clean}")
+
+        audio_buffer = AudioBufferProcessor(
+            sample_rate=8000, num_channels=2, buffer_size=0, auto_start_recording=True
+        )
+
+        @audio_buffer.event_handler("on_audio_data")
+        async def on_audio_data(buffer, audio: bytes, sample_rate: int, num_channels: int):
+            artifacts.save_recording(audio, sample_rate, num_channels)
+
+        @audio_buffer.event_handler("on_recording_started")
+        async def on_recording_started(buffer):
+            logger.info(f"Audio recording started for call {artifacts.call_id}")
+
+        @audio_buffer.event_handler("on_recording_stopped")
+        async def on_recording_stopped(buffer):
+            logger.info(f"Audio recording stopped for call {artifacts.call_id}")
+
         if opening_line:
-            artifacts.add_message("assistant", opening_line)
-            # Opening line seedha TTS se (LLM ka wait nahi), aur uninterruptible
-            greeting = TTSSpeakFrame(opening_line)
-            greeting.interruptible = False
-            await worker.queue_frames([greeting])
+            kickoff = (
+                "The call has connected and the opening line was already spoken aloud: "
+                f'"{opening_line}" Do not say it again. Wait for the caller\'s reply and '
+                "continue from the next step of the flow."
+            )
         else:
-            await worker.queue_frames([LLMRunFrame()])
+            kickoff = "The call has connected. Begin the call now."
 
-    @transport.event_handler("on_client_disconnected")
-    async def on_client_disconnected(transport, client):
-        logger.info("Outbound call ended")
-        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        write_user_log(f"===== CALL ENDED [{now}] | call_uuid: {artifacts.call_id} =====")
-        artifacts.finish()
-        # Form submit nahi hua (user ne kaat diya / form nahi hai) toh Laravel ko status bhejo
-        await report_if_unsubmitted(state, artifacts.user_spoke())
-        await runner.cancel()
-
-    try:
-        await runner.run()
-    finally:
-        # Pipeline band ho chuki hai, recording file save ho chuki hai.
-        # (user ne kaata ho ya bot ne, dono raaste yahin aate hain)
-        artifacts.finish()
-        await finalize_call(
-            state,
-            artifacts.call_id,
-            artifacts.messages,
-            artifacts.started_at,
-            artifacts.recording_path if artifacts.recording_saved else None,
+        context = LLMContext(
+            messages=[{"role": "user", "content": kickoff}],
+            tools=ToolsSchema(standard_tools=tools),
         )
+        user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
+            context,
+            user_params=LLMUserAggregatorParams(vad_analyzer=make_vad()),
+        )
+
+        pipeline = Pipeline(
+            [
+                transport.input(),
+                stt,
+                call_event_logger,
+                user_aggregator,
+                llm,
+                assistant_turn_tracker,
+                assistant_text_logger,
+                tts,
+                transport.output(),
+                audio_buffer,
+                assistant_aggregator,
+            ]
+        )
+
+        worker = PipelineWorker(
+            pipeline,
+            params=PipelineParams(
+                audio_in_sample_rate=8000,
+                audio_out_sample_rate=8000,
+                enable_metrics=True,
+                enable_usage_metrics=True,
+            ),
+        )
+
+        runner = WorkerRunner(handle_sigint=handle_sigint)
+        await runner.add_workers(worker)
+
+        @transport.event_handler("on_client_connected")
+        async def on_client_connected(transport, client):
+            logger.info("EVENT: client connected, starting conversation")
+            now = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S")
+            write_user_log(
+                f"\n===== CALL STARTED [{now}] | call_uuid: {artifacts.call_id} | run: {state.run_id} "
+                f"| name: {user_name} | phone: {phone_number} ====="
+            )
+            if opening_line:
+                artifacts.add_message("assistant", opening_line)
+                logger.info(f"BOT (opening): {opening_line}")
+                greeting = TTSSpeakFrame(opening_line)
+                greeting.interruptible = False
+                await worker.queue_frames([greeting])
+            else:
+                await worker.queue_frames([LLMRunFrame()])
+
+        @transport.event_handler("on_client_disconnected")
+        async def on_client_disconnected(transport, client):
+            if not state.end_reason:
+                state.end_reason = "caller_disconnected"
+            logger.info(f"EVENT: client disconnected | end_reason={state.end_reason}")
+            now = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S")
+            write_user_log(f"===== CALL ENDED [{now}] | call_uuid: {artifacts.call_id} =====")
+            artifacts.finish()
+            await report_if_unsubmitted(state, artifacts.user_spoke(), artifacts.call_id)
+            await runner.cancel()
+
+        try:
+            await runner.run()
+        finally:
+            artifacts.finish()
+            await report_if_unsubmitted(state, artifacts.user_spoke(), artifacts.call_id)
+            await finalize_call(
+                state,
+                artifacts.call_id,
+                artifacts.messages,
+                artifacts.started_at,
+                artifacts.recording_path if artifacts.recording_saved else None,
+            )
+            logger.info(
+                f"CALL SUMMARY | call_uuid={artifacts.call_id} run={state.run_id} "
+                f"ai_call={state.ai_call_id} submitted={state.submitted} "
+                f"status_reported={state.status_reported} user_spoke={artifacts.user_spoke()} "
+                f"messages={len(artifacts.messages)} end_reason={state.end_reason or 'pipeline_finished'}"
+            )
+            logger.remove(sink_id)
 
 
 async def bot(runner_args: RunnerArguments):
@@ -410,19 +466,22 @@ async def bot(runner_args: RunnerArguments):
 
     agent_id = body.get("agent_id")
     if not agent_id:
-        raise RuntimeError("agent_id /start body me nahi aaya")
+        raise RuntimeError("agent_id missing in /start body")
 
-    # Config pehle laao, kyunki noise_filter transport banane se pehle chahiye
     try:
         config = await fetch_agent_config(agent_id, build_variables(body))
     except Exception as e:
-        logger.error(f"Agent config nahi mila: {e}")
-        # Call connect ho chuki hai par bot chal nahi sakta: flow ko retry path pe bhejo
-        await post_call_status(body.get("run_id"), "failed")
+        logger.error(f"Failed to fetch agent config: {e}")
+        await post_call_status(
+            body.get("run_id"),
+            "failed",
+            call_uuid=body.get("call_uuid"),
+            ai_call_id=body.get("ai_call_id"),
+        )
         raise
 
     if not (config.get("voice_settings") or {}).get("voice_id") and not os.getenv("CARTESIA_VOICE_ID"):
-        raise RuntimeError("Voice ID nahi hai: agent ke voice settings ya CARTESIA_VOICE_ID set karo")
+        raise RuntimeError("Voice ID missing: configure agent voice_settings or CARTESIA_VOICE_ID")
 
     noise_filter = make_noise_filter(config)
     transport_params = {
@@ -433,10 +492,7 @@ async def bot(runner_args: RunnerArguments):
         ),
     }
 
-    # create_transport telephony provider detect karke Plivo serializer banata hai
-    # (PLIVO_AUTH_ID / PLIVO_AUTH_TOKEN use karta hai).
     transport = await create_transport(runner_args, transport_params)
-
     await run_bot(transport, runner_args.handle_sigint, body, config)
 
 

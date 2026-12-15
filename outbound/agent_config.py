@@ -1,15 +1,10 @@
 """agent_config.py
 
-Laravel (AutoCRM) se jude saare helpers:
-  - agent ka config fetch karna
-  - config se dynamic tools banana (end call, schedule callback, submit_form)
-  - form submit karna (X-Form-Secret ke saath)
-  - call ka status Laravel ke webhook ko bhejna (busy / not_answer / callback_later ...)
-
-.env me chahiye:
-  LARAVEL_BASE_URL=http://127.0.0.1:8000
-  AUTOCRM_AGENT_TOKEN=...            (Laravel ke AUTOCRM_AGENT_TOKEN jaisa)
-  AUTOCRM_WEBHOOK_SECRET=...         (khali ho toh header nahi bhejta)
+Laravel (AutoCRM) integration helpers:
+  - Fetch rendered agent config
+  - Build dynamic LLM tools (call_action, schedule_callback, submit_form)
+  - Submit form data and call artifacts with Bearer token auth
+  - Post call status webhooks with retries and SQLite persistence
 """
 
 import asyncio
@@ -21,25 +16,24 @@ from pathlib import Path
 
 import httpx
 from loguru import logger
-from pipecat.frames.frames import EndWorkerFrame, FunctionCallResultProperties
+from pipecat.frames.frames import EndWorkerFrame, FunctionCallResultProperties, TTSSpeakFrame
 
 try:
     from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
-except ImportError:  # purane pipecat versions
+except ImportError:
     from pipecat.adapters.schemas.function_schema import FunctionSchema
+
+from call_store import save_callback_result
 
 MAX_SUBMIT_ATTEMPTS = 3
 IST = timezone(timedelta(hours=5, minutes=30))
-PENDING_DIR = Path(__file__).parent / "logs" / "pending_artifacts"   # Laravel ko na pahunchne wale transcripts yahan rukte hain
+PENDING_DIR = Path(__file__).parent / "logs" / "pending_artifacts"
 
 
 def _env(name: str, default: str = "") -> str:
     return os.getenv(name, default)
 
 
-# ---------------------------------------------------------------------------
-# State of one call
-# ---------------------------------------------------------------------------
 @dataclass
 class CallState:
     run_id: int | None = None
@@ -48,17 +42,20 @@ class CallState:
     submitted: bool = False
     submit_attempts: int = 0
     callback_at: str | None = None
-    ai_call_id: int | None = None      # Laravel ki ai_calls row (transcript + recording yahin judta hai)
+    ai_call_id: int | None = None
+    status_reported: bool = False
+    end_reason: str | None = None
+    current_turn_spoke: bool = False
 
 
 # ---------------------------------------------------------------------------
 # Laravel API
 # ---------------------------------------------------------------------------
 async def fetch_agent_config(agent_id, variables: dict) -> dict:
-    """Agent ka rendered config (prompt, opening line, tools, form...) Laravel se lao."""
+    """Fetch rendered agent config (prompt, opening line, tools, form) from Laravel."""
     base = _env("LARAVEL_BASE_URL").rstrip("/")
     if not base:
-        raise RuntimeError("LARAVEL_BASE_URL .env me set nahi hai")
+        raise RuntimeError("LARAVEL_BASE_URL is not set in .env")
 
     url = f"{base}/api/autocrm/voice-agents/{agent_id}/config"
     headers = {
@@ -73,10 +70,17 @@ async def fetch_agent_config(agent_id, variables: dict) -> dict:
     return resp.json()
 
 
-async def post_call_status(run_id, status: str, callback_at: str | None = None) -> bool:
-    """Call ka result Laravel ke call-status webhook ko batao (flow aage badhega)."""
+async def post_call_status(
+    run_id,
+    status: str,
+    callback_at: str | None = None,
+    call_uuid: str | None = None,
+    ai_call_id=None,
+) -> bool:
+    """Send call status to Laravel webhook with retries and SQLite fallback logging."""
     base = _env("LARAVEL_BASE_URL").rstrip("/")
     if not (base and run_id):
+        logger.warning(f"call-status skipped: base={bool(base)} run_id={run_id} status={status}")
         return False
 
     payload = {"run_id": int(run_id), "status": status}
@@ -84,18 +88,49 @@ async def post_call_status(run_id, status: str, callback_at: str | None = None) 
         payload["callback_at"] = callback_at
 
     headers = {
-            "Authorization": f"Bearer {_env('AUTOCRM_AGENT_TOKEN')}",
-            "Accept": "application/json",
-        }
-    print(f"call-status webhook run={run_id} status={status} payload={payload} headers={headers}")
-    try:
-        async with httpx.AsyncClient(timeout=10) as client:
-            resp = await client.post(f"{base}/api/autocrm/webhooks/call-status", json=payload, headers=headers)
-        logger.info(f"call-status webhook run={run_id} status={status} -> HTTP {resp.status_code}")
-        return resp.status_code < 300
-    except Exception as e:  # network error
-        logger.error(f"call-status webhook failed: {e}")
-        return False
+        "Authorization": f"Bearer {_env('AUTOCRM_AGENT_TOKEN')}",
+        "Accept": "application/json",
+    }
+    url = f"{base}/api/autocrm/webhooks/call-status"
+
+    delivered = False
+    http_status = None
+    last_error = None
+
+    for attempt, delay in enumerate((1, 3, 0), start=1):
+        try:
+            async with httpx.AsyncClient(timeout=10) as client:
+                resp = await client.post(url, json=payload, headers=headers)
+            http_status = resp.status_code
+            logger.info(
+                f"call-status webhook attempt={attempt} run={run_id} status={status} "
+                f"-> HTTP {resp.status_code} body={resp.text[:300]}"
+            )
+            if resp.status_code < 300:
+                delivered = True
+                last_error = None
+                break
+            last_error = f"HTTP {resp.status_code}: {resp.text[:250]}"
+            if resp.status_code < 500 and resp.status_code not in (408, 429):
+                break
+        except Exception as e:
+            last_error = str(e)
+            logger.error(f"call-status webhook attempt={attempt} run={run_id} failed: {e}")
+        if delay:
+            await asyncio.sleep(delay)
+
+    save_callback_result(
+        kind="status",
+        payload=payload,
+        delivered=delivered,
+        http_status=http_status,
+        error=last_error,
+        call_uuid=call_uuid,
+        ai_call_id=ai_call_id,
+        run_id=run_id,
+        state="unanswered" if status in ("busy", "not_answer", "no-answer", "failed") else "completed",
+    )
+    return delivered
 
 
 # ---------------------------------------------------------------------------
@@ -109,7 +144,7 @@ _FORMAT_HINT = {
 
 
 def field_to_property(field: dict) -> dict:
-    """Form ke ek field ko LLM tool ki property me badlo."""
+    """Convert one form field definition into an LLM tool parameter schema."""
     ftype = field.get("type", "text")
     desc = (field.get("description") or field.get("label") or field["name"]).strip()
 
@@ -166,7 +201,7 @@ def build_tools(config: dict) -> list[FunctionSchema]:
 
 
 def clean_form_data(arguments: dict, form: dict) -> dict:
-    """None aur khali strings hatao (False aur 0 rakho). Sirf form ke fields jaane do."""
+    """Drop None and blank strings (keep False and 0). Only allow declared form fields."""
     allowed = {f["name"] for f in (form.get("fields") or [])}
     out = {}
     for key, value in (arguments or {}).items():
@@ -192,16 +227,23 @@ def make_submit_handler(state: CallState, call_id: str):
             "ai_call_id": state.ai_call_id,
             "data": clean_form_data(params.arguments, form),
         }
-        headers = {"X-Form-Secret": form.get("secret") or "", "Accept": "application/json"}
 
         result = {"ok": False, "error": "unknown"}
+        http_status = None
+        last_error = None
+        headers = {
+            "Authorization": f"Bearer {_env('AUTOCRM_AGENT_TOKEN')}",
+            "Accept": "application/json",
+        }
+
         try:
             async with httpx.AsyncClient(timeout=15) as client:
-                headers = {
-                        "Authorization": f"Bearer {_env('AUTOCRM_AGENT_TOKEN')}",
-                        "Accept": "application/json",
-                    }
                 resp = await client.post(form["submit_url"], json=payload, headers=headers)
+            http_status = resp.status_code
+            logger.info(
+                f"submit_form attempt={state.submit_attempts} run={state.run_id} "
+                f"data={payload['data']} -> HTTP {resp.status_code} body={resp.text[:300]}"
+            )
             if resp.status_code < 300:
                 state.submitted = True
                 result = {"ok": True}
@@ -210,16 +252,28 @@ def make_submit_handler(state: CallState, call_id: str):
                     result = {"ok": False, "errors": resp.json().get("errors")}
                 except Exception:
                     result = {"ok": False, "error": "validation failed"}
+                last_error = str(result)
             else:
                 result = {"ok": False, "error": f"HTTP {resp.status_code}"}
+                last_error = f"HTTP {resp.status_code}: {resp.text[:250]}"
         except Exception as e:
+            last_error = str(e)
             logger.error(f"submit_form network error: {e}")
             result = {"ok": False, "error": "network error"}
 
-        logger.info(f"submit_form attempt={state.submit_attempts} ok={result['ok']}")
+        save_callback_result(
+            kind="form",
+            payload=payload,
+            delivered=state.submitted,
+            http_status=http_status,
+            error=last_error,
+            call_uuid=call_id,
+            ai_call_id=state.ai_call_id,
+            run_id=state.run_id,
+            extra_url=form.get("submit_url"),
+        )
 
-        # Success: LLM dobara na bole (wo usi turn me "Shall I end the call?" pooch chuka hai).
-        # Fail: LLM ko dobara chance do, par MAX attempts ke baad ruk jao.
+        # Avoid extra LLM turn on success; allow retry on failure up to MAX_SUBMIT_ATTEMPTS
         run_llm = (not state.submitted) and state.submit_attempts < MAX_SUBMIT_ATTEMPTS
         await params.result_callback(result, properties=FunctionCallResultProperties(run_llm=run_llm))
 
@@ -229,6 +283,7 @@ def make_submit_handler(state: CallState, call_id: str):
 def make_callback_handler(state: CallState):
     async def schedule_callback(params):
         state.callback_at = (params.arguments or {}).get("callback_time")
+        logger.info(f"schedule_callback run={state.run_id} callback_at={state.callback_at}")
         await params.result_callback({"status": "saved"})
 
     return schedule_callback
@@ -236,11 +291,17 @@ def make_callback_handler(state: CallState):
 
 def make_end_handler(state: CallState, write_log=lambda line: None):
     async def call_action(params):
-        if not (params.arguments or {}).get("end_call"):
-            await params.result_callback({"status": "ignored"}, properties=FunctionCallResultProperties(run_llm=False))
+        args = params.arguments or {}
+        logger.info(f"TOOL call_action invoked | run={state.run_id} args={args}")
+
+        if not args.get("end_call"):
+            await params.result_callback(
+                {"status": "ignored"},
+                properties=FunctionCallResultProperties(run_llm=False),
+            )
             return
 
-        # Form attached hai toh submit ke bina call nahi katega
+        # Block hangup if an attached form has not been submitted yet
         blocked = state.form and not state.submitted and state.submit_attempts < MAX_SUBMIT_ATTEMPTS
         if blocked:
             logger.warning("call_action blocked: submit_form pending")
@@ -249,55 +310,74 @@ def make_end_handler(state: CallState, write_log=lambda line: None):
             )
             return
 
-        logger.info("call_action: end_call requested, hanging up after the goodbye")
+        state.end_reason = "bot_call_action"
+        logger.info("call_action: end_call requested, hanging up after goodbye")
         write_log("[BOT] call_action end_call")
-        await params.result_callback({"status": "ending_call"}, properties=FunctionCallResultProperties(run_llm=False))
-        # Goodbye audio flush hone ke baad pipeline band hoti hai aur Plivo call kat jaati hai
+        await params.result_callback(
+            {"status": "ending_call"},
+            properties=FunctionCallResultProperties(run_llm=False),
+        )
+
+        # Speak a brief fallback goodbye only if the LLM did not speak in this turn
+        if not state.current_turn_spoke:
+            goodbye = TTSSpeakFrame("Thank you for your time, take care. Goodbye.")
+            goodbye.interruptible = False
+            await params.llm.push_frame(goodbye)
+
         await params.llm.push_frame(EndWorkerFrame(reason="call_action end_call"))
 
     return call_action
 
 
 # ---------------------------------------------------------------------------
-# Call khatam hone par: agar form submit nahi hua toh status bhejo
+# End-of-call fallback status reporting
 # ---------------------------------------------------------------------------
 def fallback_status(state: CallState, user_spoke: bool) -> str:
     if state.callback_at:
         return "callback_later"
-    return "answer" if user_spoke else "not_answer"   # chup-chaap connected = voicemail / auto-attendant
+    return "answer" if user_spoke else "not_answer"
 
 
-async def report_if_unsubmitted(state: CallState, user_spoke: bool) -> None:
-    if state.submitted or not state.run_id:
+async def report_if_unsubmitted(state: CallState, user_spoke: bool, call_id: str | None = None) -> None:
+    if state.status_reported or state.submitted or not state.run_id:
         return
-    await post_call_status(state.run_id, fallback_status(state, user_spoke), state.callback_at)
+    state.status_reported = True
+    status = fallback_status(state, user_spoke)
+    logger.info(f"report_if_unsubmitted: run={state.run_id} status={status} user_spoke={user_spoke}")
+    await post_call_status(
+        state.run_id,
+        status,
+        callback_at=state.callback_at,
+        call_uuid=call_id,
+        ai_call_id=state.ai_call_id,
+    )
 
 
 # ---------------------------------------------------------------------------
-# Call ke baad: recording -> S3, transcript + recording link -> Laravel
+# Post-call S3 upload + Laravel artifacts delivery
 # ---------------------------------------------------------------------------
 def recording_key(run_id, call_id: str) -> str:
-    """S3 key: ai-calls/<run_id>/<call_id>.wav  (Laravel me folder = ai-calls/<run_id>, stored name = <call_id>.wav)"""
+    """Build S3 object key: ai-calls/<run_id>/<call_id>.wav."""
     folder = (_env("S3_RECORDINGS_FOLDER") or "ai-calls").strip("/")
     return f"{folder}/{run_id or 'no-run'}/{call_id}.wav"
 
 
 def upload_to_s3(local_path: str, key: str) -> None:
-    """Blocking upload (asyncio.to_thread se bulao). Creds: .env ya IAM role (boto3 default chain)."""
-    import boto3  # lazy: boto3 na ho toh bot baaki sab chalata hai
+    """Blocking S3 upload (invoke via asyncio.to_thread)."""
+    import boto3
 
     bucket = _env("S3_BUCKET") or _env("AWS_BUCKET")
     if not bucket:
-        raise RuntimeError("S3_BUCKET (ya AWS_BUCKET) .env me set nahi hai")
+        raise RuntimeError("S3_BUCKET (or AWS_BUCKET) is not set in .env")
 
     region = _env("AWS_DEFAULT_REGION") or _env("AWS_REGION") or None
     client = boto3.client("s3", region_name=region)
-    client.upload_file(local_path, bucket, key, ExtraArgs={"ContentType": "audio/wav"})   # private object, koi ACL nahi
+    client.upload_file(local_path, bucket, key, ExtraArgs={"ContentType": "audio/wav"})
     logger.info(f"Recording uploaded to s3://{bucket}/{key}")
 
 
 def transcript_text(messages: list[dict]) -> str:
-    """Plain text transcript: [hh:mm:ss] Agent: ... / User: ..."""
+    """Format plain-text transcript: [HH:MM:SS] Agent/User: ..."""
     lines = []
     for m in messages:
         who = "Agent" if m.get("role") == "assistant" else "User"
@@ -310,32 +390,57 @@ def transcript_text(messages: list[dict]) -> str:
     return "\n".join(lines)
 
 
-async def post_call_artifacts(ai_call_id, payload: dict) -> bool:
-    """Transcript + recording path Laravel ko bhejo. Network/5xx par 3 baar try, 401/422 par turant ruko."""
+async def post_call_artifacts(
+    ai_call_id,
+    payload: dict,
+    call_uuid: str | None = None,
+    run_id=None,
+) -> bool:
+    """Send transcript and S3 recording key to Laravel with retries and SQLite logging."""
     base = _env("LARAVEL_BASE_URL").rstrip("/")
     url = f"{base}/api/autocrm/ai-calls/{ai_call_id}/artifacts"
-    headers = {"Authorization": f"Bearer {_env('AUTOCRM_AGENT_TOKEN')}", "Accept": "application/json"}
+    headers = {
+        "Authorization": f"Bearer {_env('AUTOCRM_AGENT_TOKEN')}",
+        "Accept": "application/json",
+    }
+
+    delivered = False
+    http_status = None
+    last_error = None
 
     for attempt, delay in enumerate((1, 3, 0), start=1):
         try:
             async with httpx.AsyncClient(timeout=20) as client:
-                headers = {
-                    "Authorization": f"Bearer {_env('AUTOCRM_AGENT_TOKEN')}",
-                    "Accept": "application/json",
-                }
                 resp = await client.post(url, json=payload, headers=headers)
+            http_status = resp.status_code
             if resp.status_code < 300:
-                logger.info(f"call artifacts delivered ai_call={ai_call_id}")
-                return True
+                logger.info(f"call artifacts delivered ai_call={ai_call_id} -> HTTP {resp.status_code}")
+                delivered = True
+                last_error = None
+                break
+            last_error = f"HTTP {resp.status_code}: {resp.text[:300]}"
             if resp.status_code < 500 and resp.status_code not in (408, 429):
-                logger.error(f"call artifacts rejected: HTTP {resp.status_code} {resp.text[:300]}")
-                return False
-            logger.warning(f"call artifacts attempt {attempt}: HTTP {resp.status_code}")
+                logger.error(f"call artifacts rejected ai_call={ai_call_id}: {last_error}")
+                break
+            logger.warning(f"call artifacts attempt {attempt} ai_call={ai_call_id}: {last_error}")
         except Exception as e:
-            logger.warning(f"call artifacts attempt {attempt} failed: {e}")
+            last_error = str(e)
+            logger.warning(f"call artifacts attempt {attempt} ai_call={ai_call_id} failed: {e}")
         if delay:
             await asyncio.sleep(delay)
-    return False
+
+    save_callback_result(
+        kind="artifacts",
+        payload=payload,
+        delivered=delivered,
+        http_status=http_status,
+        error=last_error,
+        call_uuid=call_uuid or payload.get("call_uuid"),
+        ai_call_id=ai_call_id,
+        run_id=run_id or payload.get("run_id"),
+        state="completed",
+    )
+    return delivered
 
 
 def spool_payload(call_id: str, ai_call_id, payload: dict, local_recording) -> Path:
@@ -343,25 +448,24 @@ def spool_payload(call_id: str, ai_call_id, payload: dict, local_recording) -> P
     path = PENDING_DIR / f"{call_id}.json"
     path.write_text(
         json.dumps(
-            {"ai_call_id": ai_call_id, "payload": payload, "local_recording": str(local_recording) if local_recording else None},
+            {
+                "ai_call_id": ai_call_id,
+                "payload": payload,
+                "local_recording": str(local_recording) if local_recording else None,
+            },
             ensure_ascii=False,
             indent=2,
         ),
         encoding="utf-8",
     )
-    logger.error(f"Laravel tak nahi pahuncha, retry ke liye saved: {path}")
+    logger.error(f"Artifacts delivery failed; spooled for retry at: {path}")
     return path
 
 
 async def finalize_call(state: CallState, call_id: str, messages: list[dict], started_at: str, recording_path=None):
-    """Call khatam hone ke baad ek baar chalao (runner.run() ke baad).
-
-    1. recording S3 pe upload
-    2. transcript + recording ka S3 path Laravel (ai_calls row) ko
-    Kuch fail ho toh call ya bot nahi girta: payload logs/pending_artifacts me rukta hai (retry_pending.py).
-    """
+    """Upload recording to S3 and deliver transcript + metadata to Laravel."""
     if not state.ai_call_id:
-        logger.info("finalize_call: ai_call_id nahi hai (Laravel flow se start nahi hui), upload skip")
+        logger.info("finalize_call: ai_call_id missing, skipping artifacts upload")
         return None
 
     try:
@@ -382,9 +486,9 @@ async def finalize_call(state: CallState, call_id: str, messages: list[dict], st
                 if _env("DELETE_LOCAL_RECORDING").lower() in ("1", "true", "yes"):
                     local.unlink(missing_ok=True)
             except Exception as e:
-                logger.error(f"Recording S3 upload fail: {e}")
+                logger.error(f"Recording S3 upload failed: {e}")
         else:
-            logger.warning("finalize_call: recording file nahi mili, sirf transcript jaayega")
+            logger.warning("finalize_call: recording file not found; sending transcript only")
 
         payload = {
             "run_id": state.run_id,
@@ -399,10 +503,15 @@ async def finalize_call(state: CallState, call_id: str, messages: list[dict], st
             "recording_size": size,
         }
 
-        ok = await post_call_artifacts(state.ai_call_id, payload)
+        ok = await post_call_artifacts(
+            state.ai_call_id,
+            payload,
+            call_uuid=call_id,
+            run_id=state.run_id,
+        )
         if not ok:
             spool_payload(call_id, state.ai_call_id, payload, local)
         return payload
-    except Exception as e:  # finalize kabhi bot ko girane nahi chahiye
+    except Exception as e:
         logger.exception(f"finalize_call failed: {e}")
         return None
