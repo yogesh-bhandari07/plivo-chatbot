@@ -13,4 +13,4 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --no-install-project --no-dev
 
 # Copy the application code
-COPY ./bot.py bot.py
+COPY ./bot.py ./agent_config.py ./call_guards.py ./call_logging.py ./call_store.py ./
